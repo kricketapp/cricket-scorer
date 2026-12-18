@@ -120,6 +120,7 @@ function step(M,I,e){
   else if(e.t==='end'){I.done=true;I.why='Innings closed';}
   else if(e.t==='ball'){
     const x=e.x||null,r=e.r|0,B=I.bowlers[I.bowler],sn=I.s,bt=I.batters[sn];
+    if(!B||!bt)return;
     const legal=!(x==='wd'||x==='nb');
     let total=r,bowlRuns=r,bat=r;
     if(x==='wd'){total=1+r;bowlRuns=total;bat=0;I.ex.wd+=total;B.wd+=total;}
@@ -232,9 +233,124 @@ const Store=(()=>{
     async remove(id){mem.delete(id);try{await tx('readwrite',s=>s.delete(id));}catch(e){}}
   };
 })();
-/* Sync adapter slot: replace publish() later to push events to a server. Today it does nothing. */
-const Sync={async publish(match){}};
 //#/STORE
+
+//#SYNC
+const Cfg={
+  get server(){try{return localStorage.getItem('cricketServer')||'';}catch(e){return Cfg._m||'';}},
+  set server(v){Cfg._m=v;try{localStorage.setItem('cricketServer',v);}catch(e){}}
+};
+async function api(action,payload){
+  const url=Cfg.server;if(!url)return{ok:false,error:'no_server'};
+  try{
+    let r;
+    if(['list','get','bymobile'].includes(action))
+      r=await fetch(url+(url.includes('?')?'&':'?')+new URLSearchParams(Object.assign({action},payload||{})).toString());
+    else
+      r=await fetch(url,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(Object.assign({action},payload||{}))});
+    return await r.json();
+  }catch(e){return{ok:false,error:'network'};}
+}
+let syncState='',pushT=null,pushing=false,pendingPush=false,retryT=null;
+let followT=null,followId=null,lastOk='',followOffline=false;
+const Sync={publish(m){schedulePush();}};
+function chipHTML(){
+  if(!M||!M.remote)return '';
+  let t='';
+  if(M.remote.follow){
+    t=followOffline?'Offline, retrying. Last update '+lastOk:(M.remote.live===false?'Waiting for a scorer. ':'Live. ')+(lastOk?'Updated '+lastOk:'Connecting…');
+  }else if(M.remote.token){
+    t={synced:'Online. Saved.',pending:'Online. Saving…',offline:'Offline. Will save when connected.',lost:'Another scorer took over.'}[syncState]||'Online.';
+  }else t='Not the scorer.';
+  return `<div class="mute" id="syncchip" style="margin:4px 0">${esc(t)}</div>`;
+}
+function updateChip(){const el=document.getElementById('syncchip');if(el)el.outerHTML=chipHTML();}
+function setSync(s){syncState=s;updateChip();}
+function canPush(){return !!(M&&M.remote&&M.remote.token&&!viewer);}
+function schedulePush(){
+  if(!canPush())return;
+  setSync('pending');clearTimeout(pushT);pushT=setTimeout(push,400);
+}
+async function pushMatch(m){
+  const r=await api('save',{id:m.id,token:m.remote.token,events:m.events});
+  if(r.ok){m.remote.dirty=false;m.remote.rev=r.rev;}
+  else if(r.error==='not_scorer'){m.remote.token=null;m.remote.dirty=false;m.remote.lost=true;}
+  return r;
+}
+async function push(){
+  if(!canPush())return;
+  if(pushing){pendingPush=true;return;}
+  pushing=true;const m=M;
+  const r=await pushMatch(m);
+  pushing=false;
+  await Store.save(m);
+  if(r.ok)setSync('synced');
+  else if(r.error==='not_scorer'){setSync('lost');if(M===m){toast('Another scorer took over this match.');startFollow(m.id);}}
+  else{setSync('offline');clearTimeout(retryT);retryT=setTimeout(schedulePush,8000);}
+  if(pendingPush){pendingPush=false;schedulePush();}
+}
+async function flushAll(){
+  if(!Cfg.server)return;
+  const list=await Store.list();
+  for(const m of list){
+    if(m.remote&&m.remote.token&&m.remote.dirty&&!(M&&M.id===m.id)){await pushMatch(m);await Store.save(m);}
+  }
+}
+window.addEventListener('online',()=>{flushAll();schedulePush();});
+function stopFollow(){clearTimeout(followT);followId=null;followOffline=false;lastOk='';}
+const clock=()=>new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'});
+async function startFollow(id){
+  stopFollow();followId=id;viewer=true;view='match';ui.tab='card';ui.panel=null;M=null;render();
+  poll();
+}
+async function poll(){
+  if(!followId)return;
+  const id=followId,since=M&&M.remote&&M.remote.follow?M.remote.rev:'';
+  const r=await api('get',{id,since});
+  if(followId!==id)return;
+  if(r.ok&&!r.unchanged){
+    followOffline=false;lastOk=clock();
+    M=Object.assign({},r.match,{remote:{id,rev:r.rev,follow:true,live:r.live}});
+    viewer=true;view='match';render();
+  }else if(r.ok){
+    followOffline=false;lastOk=clock();M.remote.live=r.live;updateChip();
+  }else if(r.error==='not_found'){
+    stopFollow();toast('That match was not found.');view='home';M=null;render();return;
+  }else{followOffline=true;updateChip();}
+  followT=setTimeout(poll,document.hidden?20000:8000);
+}
+async function claimMatch(id,pin){
+  const r=await api('claim',{id,pin});
+  if(!r.ok)return r;
+  stopFollow();
+  M=Object.assign({},r.match,{remote:{id,token:r.token,epoch:r.epoch,rev:r.rev,dirty:false}});
+  viewer=false;view='match';ui.tab='score';ui.panel=null;ui.extra=null;
+  await Store.save(M);setSync('synced');
+  return r;
+}
+async function handOver(){
+  const m=M;
+  if(m.remote.dirty){const p=await pushMatch(m);if(!p.ok&&p.error==='network'){toast('No connection. Try again when online.');return;}}
+  const r=await api('release',{id:m.id,token:m.remote.token});
+  if(!r.ok&&r.error==='network'){toast('No connection. Try again when online.');return;}
+  m.remote.token=null;await Store.save(m);
+  startFollow(m.id);
+}
+function liveLink(){
+  const base=location.href.split('#')[0].split('?')[0];
+  return base+'?s='+encodeURIComponent(Cfg.server)+'&m='+encodeURIComponent(M.id);
+}
+async function loadLive(){
+  const el=document.getElementById('live');if(!el)return;
+  const r=await api('list');
+  if(view!=='home')return;
+  if(!r.ok){el.innerHTML='<span class="mute">Could not reach the server.</span>';return;}
+  el.innerHTML=matchRows(r.matches)||'<span class="mute">No online matches yet.</span>';
+}
+function matchRows(list){
+  return (list||[]).map(m=>`<div class="row sp" style="padding:6px 0;border-bottom:1px solid var(--line)"><div><b>${esc(m.name)}</b><div class="mute">${esc((m.teams||[]).join(' v '))} · ${m.live?'live':'no scorer'} · ${new Date(m.updated).toLocaleString([], {day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})}</div></div><button class="pri" data-a="watch" data-v="${esc(m.id)}">Watch</button></div>`).join('');
+}
+//#/SYNC
 
 /* ---- sharing codes ---- */
 function b64u(bytes){let s='';for(let i=0;i<bytes.length;i+=8192)s+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
@@ -271,14 +387,14 @@ const KINDS=['bowled','caught','lbw','run out','stumped','hit wicket'];
 const SAMPLE_A='Arjun\nBilal\nChris\nDev\nEli\nFarhan\nGavin\nHari\nIshan\nJack\nKabir';
 const SAMPLE_B='Liam\nMohan\nNikhil\nOmar\nPranav\nQasim\nRohan\nSam\nTariq\nUday\nVihaan';
 let M=null,D=null,view='home',viewer=false;
-let S={name:'',tA:'Team A',pA:'',tB:'Team B',pB:'',overs:10,toss:0,elect:'bat',lms:false,maxb:0,err:'',del:null,paste:'',pasteErr:''};
+let S={name:'',tA:'Team A',pA:'',tB:'Team B',pB:'',overs:10,toss:0,elect:'bat',lms:false,maxb:0,err:'',del:null,paste:'',pasteErr:'',online:true,pin:'',mob:'',claimPin:'',claimErr:'',srv:null,srvMsg:''};
 let ui={tab:'score',extra:null,panel:null,wk:{k:'bowled',o:'s',f:'',r:0},ret:'s',err:''};
 let dl=null;
 (async()=>{try{dl=await claude.use('downloads');}catch(e){dl=null;} if(view==='match'&&ui.tab==='share')render();})();
 
 function toast(t){const el=$('#toast');el.textContent=t;el.classList.add('on');clearTimeout(toast.t);toast.t=setTimeout(()=>el.classList.remove('on'),2200);}
 function commit(ev){M.events.push(ev);persist();render();}
-function persist(){if(viewer)return;Store.save(M);Sync.publish(M);}
+function persist(){if(viewer)return;if(M.remote&&M.remote.token)M.remote.dirty=true;Store.save(M);Sync.publish(M);}
 
 /* ---- views ---- */
 function sumLine(m,d){
@@ -299,6 +415,11 @@ async function renderHome(){
   <h2>Your matches</h2>
   <button class="pri" data-a="new" style="width:100%">New match</button>
   ${rows||'<p class="mute">No matches yet. Start one above.</p>'}
+  ${Cfg.server?`<h3>Live matches</h3><div class="card" id="live"><span class="mute">Loading…</span></div>
+  <h3>Find a player's matches</h3><div class="card"><label for="mob" style="margin-top:0">Mobile number</label>
+  <input type="text" id="mob" data-k="mob" inputmode="tel" value="${esc(S.mob)}" placeholder="+31 6 12345678">
+  <div class="row" style="margin-top:10px"><button class="pri" data-a="mob-search">Search</button></div>
+  <div id="mine" style="margin-top:8px"></div><p class="mute" style="margin-bottom:0">Shows match names only. Phone numbers are never shown to anyone.</p></div>`:'<p class="note">Online sharing is off. Add your server under Server settings to let others follow matches live.</p>'}
   <h3>Open a shared score</h3>
   <div class="card">
     <p class="mute" style="margin-top:0">Paste a viewer code or link from the scorer, or choose a match file (.json).</p>
@@ -307,8 +428,16 @@ async function renderHome(){
     <div class="row" style="margin-top:10px"><button class="pri" data-a="viewer-open">View score</button>
     <label class="mute" style="margin:0;display:inline-flex;gap:8px;align-items:center">or file <input type="file" id="file" accept=".json,application/json"></label></div>
   </div>
-  <p class="mute">Matches are kept in this browser only. Use Share to copy the score, or export a file to keep.</p>`;
+  <div class="row sp" style="margin-top:14px"><span class="mute">Matches on this phone are kept in this browser.</span><button class="ghost" data-a="settings">Server settings</button></div>`;
   syncBack();
+  if(Cfg.server)loadLive();
+}
+function settingsHTML(){
+  return `<h2>Server settings</h2><div class="card">
+  <p class="mute" style="margin-top:0">Paste the Web app URL from your Google Apps Script deployment. It ends in /exec. Leave it empty to score on this phone only.</p>
+  <label for="srv">Server URL</label><input type="text" id="srv" data-k="srv" value="${esc(S.srv==null?Cfg.server:S.srv)}" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off">
+  <div class="row" style="margin-top:12px"><button class="pri" data-a="srv-save">Save</button><button data-a="srv-test">Test connection</button></div>
+  ${S.srvMsg?`<div class="note">${esc(S.srvMsg)}</div>`:''}</div>`;
 }
 function syncBack(){$('#back').hidden=view==='home';}
 
@@ -320,6 +449,7 @@ function setupHTML(){
     <div><label for="f-tb">Team B</label><input type="text" id="f-tb" data-k="tB" value="${esc(S.tB)}"></div></div>
     <label for="f-pa">Team A players, one per line</label><textarea id="f-pa" data-k="pA">${esc(S.pA)}</textarea>
     <label for="f-pb">Team B players, one per line</label><textarea id="f-pb" data-k="pB">${esc(S.pB)}</textarea>
+    <p class="mute" style="margin:8px 0 0">One player per line. To add a mobile number, put it after the name, like <i>Arjun, +31612345678</i>. It is optional, stays private, and lets you find a player's matches later.</p>
     <button class="ghost" data-a="sample" style="margin-top:8px">Fill sample teams</button>
   </div>
   <div class="card">
@@ -329,25 +459,49 @@ function setupHTML(){
     <div><label for="f-el">Chose to</label><select id="f-el" data-k="elect"><option value="bat" ${S.elect==='bat'?'selected':''}>Bat</option><option value="bowl" ${S.elect==='bowl'?'selected':''}>Bowl</option></select></div></div>
     <label class="chk" for="f-lms"><input type="checkbox" id="f-lms" data-k="lms" ${S.lms?'checked':''}><span>Last man stands. The last batter can bat alone, so a side is out only when every player is out.</span></label>
   </div>
+  <div class="card">${Cfg.server?`<label class="chk" for="f-on" style="margin-top:0"><input type="checkbox" id="f-on" data-k="online" ${S.online?'checked':''}><span>Save online so anyone with the link can follow this match.</span></label>
+  ${S.online?`<label for="f-pin">Scorer PIN (4 to 20 characters)</label><input type="text" id="f-pin" data-k="pin" value="${esc(S.pin)}" autocomplete="off"><p class="mute" style="margin:6px 0 0">Share this PIN only with people who may score. It lets them take over from you.</p>`:''}`:'<p class="mute" style="margin:0">Online sharing is off. Add a server under Server settings on the home screen to let others follow live.</p>'}</div>
   ${S.err?`<div class="msg">${esc(S.err)}</div>`:''}
   <button class="pri" data-a="start" style="width:100%">Start match</button>`;
 }
 function parsePlayers(t){
-  const seen={},out=[];
-  String(t).split(/[\n,]+/).map(s=>s.trim()).filter(Boolean).forEach(n=>{
-    let k=n,i=2;while(seen[k.toLowerCase()])k=n+' ('+(i++)+')';seen[k.toLowerCase()]=1;out.push(k);});
-  return out;
+  const seen={},names=[],phones={};
+  String(t).split(/\n/).map(x=>x.trim()).filter(Boolean).forEach(line=>{
+    let name=line,phone='';
+    const m=line.match(/^(.*?)[\s,;\t]+(\+?\d[\d\s().-]{5,})$/);
+    if(m){name=m[1].replace(/[,;\s]+$/,'').trim();phone=m[2].replace(/[^\d+]/g,'');}
+    if(!name)return;
+    let k=name,i=2;while(seen[k.toLowerCase()])k=name+' ('+(i++)+')';seen[k.toLowerCase()]=1;
+    names.push(k);if(phone)phones[k]=phone;
+  });
+  return{names,phones};
 }
 function startMatch(){
-  const a=parsePlayers(S.pA),b=parsePlayers(S.pB),ov=parseInt(S.overs,10);
+  const A=parsePlayers(S.pA),B=parsePlayers(S.pB),a=A.names,b=B.names,ov=parseInt(S.overs,10);
   if(a.length<2||b.length<2){S.err='Each team needs at least 2 players.';return false;}
   if(!(ov>=1&&ov<=50)){S.err='Overs must be between 1 and 50.';return false;}
+  const online=!!(Cfg.server&&S.online);
+  if(online&&(String(S.pin).length<4||String(S.pin).length>20)){S.err='Choose a scorer PIN of 4 to 20 characters.';return false;}
   const tA=(S.tA||'Team A').trim()||'Team A',tB=(S.tB||'Team B').trim()||'Team B';
   const w=+S.toss,batFirst=S.elect==='bat'?w:1-w;
-  M={id:uid(),name:(S.name||'').trim()||`${tA} v ${tB}`,created:Date.now(),updated:Date.now(),
+  const contacts={};
+  a.forEach(n=>{if(A.phones[n])contacts['0|'+n]=A.phones[n];});
+  b.forEach(n=>{if(B.phones[n])contacts['1|'+n]=B.phones[n];});
+  M={id:uid()+uid().slice(0,2),name:(S.name||'').trim()||`${tA} v ${tB}`,created:Date.now(),updated:Date.now(),
     teams:[{name:tA,players:a},{name:tB,players:b}],overs:ov,lms:!!S.lms,maxb:Math.max(0,parseInt(S.maxb,10)||0),
-    toss:{w,e:S.elect},events:[{t:'inn',bat:batFirst,bowl:1-batFirst}]};
-  S.err='';persist();return true;
+    toss:{w,e:S.elect},events:[{t:'inn',bat:batFirst,bowl:1-batFirst}],contacts};
+  S.err='';return true;
+}
+async function createOnline(){
+  const make=()=>({id:M.id,name:M.name,overs:M.overs,lms:M.lms,maxb:M.maxb,teams:M.teams,toss:M.toss,events:M.events,contacts:M.contacts});
+  let r=await api('create',{match:make(),pin:S.pin});
+  if(!r.ok&&r.error==='exists'){M.id=uid()+uid().slice(0,2);r=await api('create',{match:make(),pin:S.pin});}
+  if(!r.ok){
+    S.err=r.error==='network'?'Could not reach the server. Check your connection, or turn off "Save online" to score on this phone only.':'The server refused the match ('+(r.error||'unknown')+').';
+    return false;
+  }
+  M.remote={id:M.id,token:r.token,rev:r.rev,epoch:r.epoch,dirty:false};
+  return true;
 }
 
 function banner(I){
@@ -481,7 +635,7 @@ async function saveFile(name,data){
 }
 function shareTab(){
   const dis=dl?'':'disabled';
-  return `<h3>Share the score</h3>
+  return `${onlineCard()}<h3>Share the score</h3>
   <div class="card"><label for="sh-t" style="margin-top:0">Score text for WhatsApp or SMS</label>
     <textarea id="sh-t" readonly style="min-height:120px">${esc(shareText(M,D))}</textarea>
     <button data-a="copy" data-v="sh-t" style="margin-top:8px">Copy text</button></div>
@@ -506,10 +660,23 @@ function matchHTML(){
   if(ui.tab==='score')body=scoreTab();
   else if(ui.tab==='card')body=(D.cur&&viewer?banner(D.cur)+(D.stage==='result'?`<div class="res">${esc(resultText(D))}</div>`:''):D.stage==='result'?`<div class="res">${esc(resultText(D))}</div>`:'')+cardHTML(D)+(viewer?viewerTools():'');
   else body=shareTab();
-  return `<h2 style="margin-bottom:2px">${esc(M.name)}</h2><div class="mute">${viewer?'Viewing a shared score':esc(M.teams[0].name)+' v '+esc(M.teams[1].name)+' · '+M.overs+' overs'}</div>
+  return `<h2 style="margin-bottom:2px">${esc(M.name)}</h2><div class="mute">${viewer?'Viewing a shared score':esc(M.teams[0].name)+' v '+esc(M.teams[1].name)+' · '+M.overs+' overs'}</div>${chipHTML()}
   ${tabs.length>1?`<div class="tabs">${tabs.map(([k,l])=>`<button class="${ui.tab===k?'on':''}" data-a="tab" data-v="${k}">${l}</button>`).join('')}</div>`:''}${body}`;
 }
+function followTools(){
+  return `<h3>Take over scoring</h3><div class="card"><p class="mute" style="margin-top:0">If you have the scorer PIN, you can continue scoring this match from this phone.</p>
+  <label for="claim-pin" style="margin-top:0">Scorer PIN</label><input type="text" id="claim-pin" data-k="claimPin" value="${esc(S.claimPin)}" autocomplete="off">
+  ${S.claimErr?`<div class="msg">${esc(S.claimErr)}</div>`:''}<button class="pri" data-a="claim" style="margin-top:10px">Take over scoring</button></div>`;
+}
+function onlineCard(){
+  if(!M.remote||!M.remote.token)return '';
+  return `<h3>Live link</h3><div class="card"><p class="mute" style="margin-top:0">Anyone with this link sees the score update live. They never see mobile numbers.</p>
+  <textarea id="sh-l" readonly style="min-height:74px">${esc(liveLink())}</textarea>
+  <div class="row" style="margin-top:8px"><button data-a="copy" data-v="sh-l">Copy link</button><button data-a="handover">Hand over scoring</button></div>
+  <p class="mute" style="margin-bottom:0">Hand over lets someone with the scorer PIN take over. If your phone dies, they can take over without you.</p></div>`;
+}
 function viewerTools(){
+  if(M.remote&&M.remote.follow)return followTools();
   return `<h3>Update this score</h3><div class="card"><textarea id="paste" data-k="paste" placeholder="Paste the newest viewer code">${esc(S.paste)}</textarea>
   ${S.pasteErr?`<div class="msg">${esc(S.pasteErr)}</div>`:''}
   <div class="row" style="margin-top:10px"><button class="pri" data-a="viewer-open">Update</button><button data-a="viewer-save">Save a copy to my matches</button></div></div>`;
@@ -519,7 +686,7 @@ function render(){
   D=M?derive(M):null;
   const app=$('#app');
   if(view==='home'){renderHome();return;}
-  app.innerHTML=view==='setup'?setupHTML():matchHTML();
+  app.innerHTML=view==='setup'?setupHTML():view==='settings'?settingsHTML():(M?matchHTML():'<p class="mute">Loading…</p>');
   syncBack();
   if(view==='match'&&ui.tab==='share')fillCode();
 }
@@ -534,11 +701,17 @@ async function openPasted(){
 }
 async function act(a,v,el){
   switch(a){
-    case 'home':M=null;viewer=false;view='home';S.del=null;ui.panel=null;ui.extra=null;return render();
+    case 'home':stopFollow();M=null;viewer=false;view='home';S.del=null;ui.panel=null;ui.extra=null;return render();
     case 'new':S.err='';view='setup';return render();
     case 'sample':S.pA=SAMPLE_A;S.pB=SAMPLE_B;return render();
-    case 'start':if(startMatch()){viewer=false;view='match';ui.tab='score';ui.panel=null;ui.extra=null;}return render();
-    case 'open':{const m=await Store.load(v);if(m){M=m;viewer=false;view='match';ui.tab='score';ui.panel=null;ui.extra=null;}return render();}
+    case 'start':{
+      if(!startMatch())return render();
+      if(Cfg.server&&S.online){el.disabled=true;const ok=await createOnline();el.disabled=false;if(!ok){M=null;return render();}}
+      viewer=false;view='match';ui.tab='score';ui.panel=null;ui.extra=null;persist();return render();}
+    case 'open':{const m=await Store.load(v);
+      if(m&&m.remote&&!m.remote.token&&Cfg.server)return startFollow(m.id);
+      if(m){M=m;viewer=false;view='match';ui.tab='score';ui.panel=null;ui.extra=null;if(M.remote&&M.remote.token){setSync(M.remote.dirty?'pending':'synced');if(M.remote.dirty)schedulePush();}}
+      return render();}
     case 'del':S.del=v;return render();
     case 'del-no':S.del=null;return render();
     case 'del-yes':await Store.remove(v);S.del=null;return render();
@@ -569,13 +742,32 @@ async function act(a,v,el){
     case 'in':return commit({t:'in',p:v});
     case 'bowler':return commit({t:'bowler',b:v});
     case 'next-inn':{const I=D.cur;return commit({t:'inn',bat:I.bowl,bowl:I.bat});}
+    case 'settings':S.srv=null;S.srvMsg='';view='settings';return render();
+    case 'srv-save':{const v2=(S.srv||'').trim();
+      if(v2&&!/^https:\/\//.test(v2)){S.srvMsg='The URL must start with https://';return render();}
+      Cfg.server=v2;S.srvMsg=v2?'Saved.':'Server removed. Scoring stays on this phone.';return render();}
+    case 'srv-test':{const v2=(S.srv==null?Cfg.server:S.srv).trim();
+      if(!/^https:\/\//.test(v2)){S.srvMsg='Enter a URL starting with https:// first.';return render();}
+      const old=Cfg.server;Cfg.server=v2;S.srvMsg='Testing…';render();
+      const r=await api('list');Cfg.server=old;
+      S.srvMsg=r.ok?'Connected. The server answered.':'Could not connect ('+(r.error||'no answer')+'). Check the URL and that access is set to Anyone.';return render();}
+    case 'watch':return startFollow(v);
+    case 'mob-search':{const box=$('#mine');if(!box)return;box.innerHTML='<span class="mute">Searching…</span>';
+      const r=await api('bymobile',{phone:S.mob});
+      if(!r.ok){box.innerHTML='<span class="mute">'+(r.error==='bad_phone'?'Enter a full mobile number.':'Could not reach the server.')+'</span>';return;}
+      box.innerHTML=r.matches.length?`<div class="mute">Matches for ${esc(r.name)}</div>`+matchRows(r.matches):'<span class="mute">No matches found for that number.</span>';return;}
+    case 'claim':{S.claimErr='';el.disabled=true;const r=await claimMatch(M.id,S.claimPin||'');el.disabled=false;
+      if(!r.ok){S.claimErr={bad_pin:'That PIN is not correct.',locked:'Too many wrong attempts. Try again in 10 minutes.',network:'No connection. Try again.',not_found:'Match not found.'}[r.error]||'Could not take over ('+r.error+').';}
+      else{S.claimPin='';toast('You are now the scorer.');}
+      return render();}
+    case 'handover':return handOver();
     case 'viewer-open':return openPasted();
     case 'viewer-save':{if(M){viewer=false;M.id=uid();await Store.save(M);toast('Saved to your matches');view='match';ui.tab='score';return render();}return;}
     case 'copy':{const ta=document.getElementById(v);if(!ta)return;
       try{await navigator.clipboard.writeText(ta.value);toast('Copied');}
       catch(e){try{ta.focus();ta.select();document.execCommand('copy');toast('Copied');}catch(e2){ta.select();toast('Select and copy the text');}}
       return;}
-    case 'dl-json':return saveFile(fname('json'),JSON.stringify(M,null,1));
+    case 'dl-json':{const o=Object.assign({},M);delete o.contacts;delete o.remote;return saveFile(fname('json'),JSON.stringify(o,null,1));}
     case 'dl-xlsx':{
       if(!window.XLSX){toast('Excel export is not available. Use the match file.');return;}
       const wb=XLSX.utils.book_new();
@@ -592,16 +784,23 @@ document.addEventListener('input',e=>{
 document.addEventListener('change',e=>{
   const t=e.target;
   if(t.id==='wkf')ui.wk.f=t.value;
-  if(t.dataset&&t.dataset.k&&t.tagName==='SELECT'&&view==='setup')render();
+  if(t.dataset&&t.dataset.k&&(t.tagName==='SELECT'||t.dataset.k==='online')&&view==='setup')render();
   if(t.id==='file'&&t.files[0]){
     const fr=new FileReader();fr.onload=()=>{S.paste=String(fr.result);openPasted();};fr.readAsText(t.files[0]);
   }
 });
 (async()=>{
+  const qs=new URLSearchParams(location.search),link=qs.get('s'),mid=qs.get('m');
+  if(link&&link.indexOf('https://script.google.com/macros/s/')===0){
+    if(!Cfg.server)Cfg.server=link;
+    else if(Cfg.server!==link&&mid){toast('This link uses a different server than the one saved here.');}
+  }
+  if(mid&&Cfg.server&&(!link||link===Cfg.server)){startFollow(mid);return;}
   if(location.hash.length>30){
     try{M=await unpack(location.hash);viewer=true;view='match';ui.tab='card';}catch(e){}
   }
   render();
+  flushAll();
 })();
 </script>
 </body>

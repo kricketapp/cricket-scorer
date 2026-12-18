@@ -1,0 +1,40 @@
+# Operating system files
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Editors and IDEs
+.vscode/
+.vs/
+.idea/
+*.swp
+*.suo
+*.user
+
+# Node tooling, if you ever add any
+node_modules/
+npm-debug.log*
+
+# Google Apps Script CLI (clasp) login and project files
+.clasprc.json
+.clasp.json
+
+# Secrets and local settings
+.env
+.env.*
+*.local
+*.pem
+*.key
+
+# Exported match data and scratch files (may contain players' details)
+*.xlsx
+*.csv
+*.bak
+*.tmp
+*.log
+match-*.json
+Test*.json
+
+# Claude working files
+.claude/
